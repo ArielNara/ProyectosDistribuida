@@ -28,3 +28,11 @@ bld/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Producción y secretos locales
+**/appsettings.Production.json
+appsettings.Production.json
+publish/
+loadtests/k6/.env.local.ps1
+loadtests/k6/results/
+

@@ -1,4 +1,4 @@
-﻿
+
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
@@ -16,18 +16,21 @@ namespace Libro.Api.Models
         [Column("Titulo")]   
         public string Titulo { get; set; } = string.Empty;
 
-        [StringLength(100)]
+        [StringLength(150)]
         [Column("Autor")]
         public string Autor { get; set; } = string.Empty;
 
-        [StringLength(20)]  
+        [StringLength(32)]  
         [Column("Isbn")]    
         public string Isbn { get; set; } = string.Empty;
         
-        [Column("Precio" , TypeName = "decimal(10, 2)")]
+        [Column("Precio" , TypeName = "decimal(18, 2)")]
         public decimal Precio { get; set; }
 
         [Column("Estado")]
-        public bool Estado { get; set; }
+        public bool Estado { get; set; } = true;
+
+        [Column("FechaCreacion")]
+        public DateTime FechaCreacion { get; set; } = DateTime.UtcNow;
     }
 }

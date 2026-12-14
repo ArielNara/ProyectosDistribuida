@@ -1,9 +1,10 @@
-﻿
 using Libro.Api.Data;
 using Libro.Api.DTOs;
 using Libro.Api.Models;
+using Libro.Api.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Net.Http.Json;
 using System.Text.Json;
 
 namespace Libro.Api.Controllers
@@ -14,31 +15,54 @@ namespace Libro.Api.Controllers
     {
         private readonly LibroDBContext _context;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly BulkInsertService _bulkInsertService;
+        private readonly IdempotencyService _idempotencyService;
 
         public LibrosController(
             LibroDBContext context,
-            IHttpClientFactory httpClientFactory)
+            IHttpClientFactory httpClientFactory,
+            BulkInsertService bulkInsertService,
+            IdempotencyService idempotencyService)
         {
             _context = context;
             _httpClientFactory = httpClientFactory;
+            _bulkInsertService = bulkInsertService;
+            _idempotencyService = idempotencyService;
         }
 
         [HttpGet]
-        public async Task<ActionResult<IEnumerable<Libros>>> GetLibros()
+        public async Task<IActionResult> GetLibros(
+            [FromQuery] int page = 1,
+            [FromQuery] int pageSize = 50,
+            CancellationToken cancellationToken = default)
         {
-            var libros = await _context.Libros
-                .AsNoTracking()
-                .ToListAsync();
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 1, 500);
 
-            return Ok(libros);
+            var total = await _context.Libros.AsNoTracking().CountAsync(cancellationToken);
+            var items = await _context.Libros
+                .AsNoTracking()
+                .OrderBy(l => l.IdLibro)
+                .Skip((page - 1) * pageSize)
+                .Take(pageSize)
+                .ToListAsync(cancellationToken);
+
+            return Ok(new
+            {
+                page,
+                pageSize,
+                total,
+                totalPages = (int)Math.Ceiling(total / (double)pageSize),
+                items
+            });
         }
 
-        [HttpGet("{id}")]
-        public async Task<ActionResult<Libros>> GetLibro(int id)
+        [HttpGet("{id:int}")]
+        public async Task<ActionResult<Libros>> GetLibro(int id, CancellationToken cancellationToken = default)
         {
             var libro = await _context.Libros
                 .AsNoTracking()
-                .FirstOrDefaultAsync(l => l.IdLibro == id);
+                .FirstOrDefaultAsync(l => l.IdLibro == id, cancellationToken);
 
             if (libro == null)
                 return NotFound();
@@ -47,11 +71,11 @@ namespace Libro.Api.Controllers
         }
 
         [HttpGet("{id:int}/con-inventario")]
-        public async Task<IActionResult> GetLibroConInventario(int id)
+        public async Task<IActionResult> GetLibroConInventario(int id, CancellationToken cancellationToken = default)
         {
             var libro = await _context.Libros
                 .AsNoTracking()
-                .FirstOrDefaultAsync(l => l.IdLibro == id);
+                .FirstOrDefaultAsync(l => l.IdLibro == id, cancellationToken);
 
             if (libro == null)
             {
@@ -66,7 +90,8 @@ namespace Libro.Api.Controllers
             try
             {
                 using var respuesta = await cliente.GetAsync(
-                    $"api/inventario/por-libro/{id}");
+                    $"api/inventario/por-libro/{id}",
+                    cancellationToken);
 
                 if (respuesta.StatusCode == System.Net.HttpStatusCode.NotFound)
                 {
@@ -80,7 +105,7 @@ namespace Libro.Api.Controllers
 
                 respuesta.EnsureSuccessStatusCode();
 
-                var json = await respuesta.Content.ReadAsStringAsync();
+                var json = await respuesta.Content.ReadAsStringAsync(cancellationToken);
 
                 var inventario = JsonSerializer.Deserialize<InventarioDtos>(
                     json,
@@ -126,53 +151,140 @@ namespace Libro.Api.Controllers
         }
 
         [HttpPost]
-        public async Task<ActionResult<Libros>> PostLibro(Libros libro)
+        public async Task<IActionResult> PostLibro(
+            [FromBody] Libros libro,
+            CancellationToken cancellationToken = default)
         {
-            _context.Libros.Add(libro);
-            await _context.SaveChangesAsync();
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
 
-            return CreatedAtAction(
-                "GetLibro",
-                new { id = libro.IdLibro },
-                libro);
+            var result = await _idempotencyService.ExecuteAsync(
+                idempotencyKey,
+                "POST /api/libros",
+                new { libro.Titulo, libro.Autor, libro.Isbn, libro.Precio, libro.Estado },
+                async () =>
+                {
+                    await SqlRetryHelper.ExecuteWithRetryAsync(async () =>
+                    {
+                        if (libro.FechaCreacion == default)
+                        {
+                            libro.FechaCreacion = DateTime.UtcNow;
+                        }
+
+                        _context.Libros.Add(libro);
+                        await _context.SaveChangesAsync(cancellationToken);
+                    }, cancellationToken: cancellationToken);
+
+                    return (StatusCodes.Status201Created, (object)libro);
+                },
+                cancellationToken);
+
+            if (result.IsReplay)
+            {
+                Response.Headers["X-Idempotency-Replay"] = "true";
+            }
+
+            return new ContentResult
+            {
+                StatusCode = result.StatusCode,
+                Content = result.ResponseJson,
+                ContentType = "application/json; charset=utf-8"
+            };
         }
 
-        [HttpPut("{id}")]
-        public async Task<IActionResult> ActualizarLibro(int id, Libros libro)
+        [HttpPost("lote")]
+        [RequestSizeLimit(104_857_600)]
+        public async Task<IActionResult> PostLibrosLote(
+            [FromBody] List<Libros> libros,
+            [FromQuery] int batchSize = 5000,
+            CancellationToken cancellationToken = default)
+        {
+            if (libros == null || libros.Count == 0)
+            {
+                return BadRequest(new { mensaje = "Debe enviar al menos un libro en el lote." });
+            }
+
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
+
+            var hashPayload = new
+            {
+                count = libros.Count,
+                batchSize,
+                firstIsbn = libros[0].Isbn,
+                lastIsbn = libros[^1].Isbn
+            };
+
+            var result = await _idempotencyService.ExecuteAsync(
+                idempotencyKey,
+                "POST /api/libros/lote",
+                hashPayload,
+                async () =>
+                {
+                    var bulkResult = await _bulkInsertService.InsertarLibrosLoteAsync(
+                        libros,
+                        batchSize,
+                        cancellationToken);
+
+                    return (StatusCodes.Status201Created, (object)bulkResult);
+                },
+                cancellationToken);
+
+            if (result.IsReplay)
+            {
+                Response.Headers["X-Idempotency-Replay"] = "true";
+            }
+
+            return new ContentResult
+            {
+                StatusCode = result.StatusCode,
+                Content = result.ResponseJson,
+                ContentType = "application/json; charset=utf-8"
+            };
+        }
+
+        [HttpPut("{id:int}")]
+        public async Task<IActionResult> ActualizarLibro(
+            int id,
+            [FromBody] Libros libro,
+            CancellationToken cancellationToken = default)
         {
             if (id != libro.IdLibro)
                 return BadRequest();
 
-            _context.Entry(libro).State = EntityState.Modified;
-            await _context.SaveChangesAsync();
+            await SqlRetryHelper.ExecuteWithRetryAsync(async () =>
+            {
+                _context.Entry(libro).State = EntityState.Modified;
+                await _context.SaveChangesAsync(cancellationToken);
+            }, cancellationToken: cancellationToken);
 
             return NoContent();
         }
 
-        [HttpDelete("{id}")]
-        public async Task<IActionResult> EliminarLibro(int id)
+        [HttpDelete("{id:int}")]
+        public async Task<IActionResult> EliminarLibro(int id, CancellationToken cancellationToken = default)
         {
-            var libro = await _context.Libros.FindAsync(id);
+            var libro = await _context.Libros.FindAsync(new object[] { id }, cancellationToken);
 
             if (libro == null)
                 return NotFound();
 
-            _context.Libros.Remove(libro);
-            await _context.SaveChangesAsync();
+            await SqlRetryHelper.ExecuteWithRetryAsync(async () =>
+            {
+                _context.Libros.Remove(libro);
+                await _context.SaveChangesAsync(cancellationToken);
+            }, cancellationToken: cancellationToken);
 
             return NoContent();
         }
 
-
-
         [HttpPost("{id:int}/crear-inventario")]
         public async Task<IActionResult> CrearInventario(
             int id,
-            CrearInventarioDto dto)
+            [FromBody] CrearInventarioDto dto,
+            CancellationToken cancellationToken = default)
         {
             var libro = await _context.Libros
                 .AsNoTracking()
-                .FirstOrDefaultAsync(l => l.IdLibro == id);
+                .FirstOrDefaultAsync(l => l.IdLibro == id, cancellationToken);
 
             if (libro == null)
             {
@@ -181,15 +293,31 @@ namespace Libro.Api.Controllers
                     mensaje = "El libro no existe."
                 });
             }
+
             dto.IdLibro = id;
             var cliente = _httpClientFactory.CreateClient("Inventario.Api");
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
+
             try
             {
-                using var respuesta = await cliente.PostAsJsonAsync(
-                    "api/Inventario/desde-libro",
-                    dto);
+                using var request = new HttpRequestMessage(HttpMethod.Post, "api/Inventario/desde-libro")
+                {
+                    Content = JsonContent.Create(dto)
+                };
 
-                var json = await respuesta.Content.ReadAsStringAsync();
+                if (!string.IsNullOrWhiteSpace(idempotencyKey))
+                {
+                    request.Headers.TryAddWithoutValidation("Idempotency-Key", idempotencyKey);
+                }
+
+                using var respuesta = await cliente.SendAsync(request, cancellationToken);
+
+                var json = await respuesta.Content.ReadAsStringAsync(cancellationToken);
+
+                if (respuesta.Headers.TryGetValues("X-Idempotency-Replay", out var replayValues))
+                {
+                    Response.Headers["X-Idempotency-Replay"] = string.Join(",", replayValues);
+                }
 
                 if (!respuesta.IsSuccessStatusCode)
                 {
@@ -201,6 +329,7 @@ namespace Libro.Api.Controllers
                             detalle = json
                         });
                 }
+
                 return Ok(new
                 {
                     mensaje = "Inventario registrado correctamente desde Libro.Api.",
@@ -223,7 +352,6 @@ namespace Libro.Api.Controllers
                 });
             }
         }
-
-
     }
 }
+

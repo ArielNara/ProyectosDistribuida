@@ -16,7 +16,7 @@ IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'api_libro_user
 BEGIN
     PRINT N'Creando login SQL api_libro_user...';
     CREATE LOGIN [api_libro_user]
-        WITH PASSWORD = N'CambiarPorClaveSegura2026!',
+        WITH PASSWORD = N'Distribuida2026',
              DEFAULT_DATABASE = [LibroDBAPI],
              CHECK_EXPIRATION = OFF,
              CHECK_POLICY = ON;

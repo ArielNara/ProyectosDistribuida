@@ -1,4 +1,4 @@
-﻿using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace Inventario.Api.Models
@@ -23,5 +23,8 @@ namespace Inventario.Api.Models
         [StringLength(100)]
         [Column("Ubicacion")]
         public string? Ubicacion { get; set; }
+
+        [Column("FechaActualizacion")]
+        public DateTime FechaActualizacion { get; set; } = DateTime.UtcNow;
     }
 }

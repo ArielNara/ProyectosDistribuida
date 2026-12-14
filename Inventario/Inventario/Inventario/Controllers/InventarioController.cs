@@ -1,11 +1,10 @@
-﻿
 using Inventario.Api.Data;
 using Inventario.Api.DTOs;
+using Inventario.Api.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using InventarioModel = Inventario.Api.Models.Inventario;
-
 
 namespace Inventario.Api.Controllers
 {
@@ -15,30 +14,54 @@ namespace Inventario.Api.Controllers
     {
         private readonly InventarioDBContext _context;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly BulkInsertService _bulkInsertService;
+        private readonly IdempotencyService _idempotencyService;
 
         public InventarioController(
             InventarioDBContext context,
-            IHttpClientFactory httpClientFactory)
+            IHttpClientFactory httpClientFactory,
+            BulkInsertService bulkInsertService,
+            IdempotencyService idempotencyService)
         {
             _context = context;
             _httpClientFactory = httpClientFactory;
+            _bulkInsertService = bulkInsertService;
+            _idempotencyService = idempotencyService;
         }
 
         [HttpGet]
-        public async Task<ActionResult<IEnumerable<InventarioModel>>> GetInventario()
+        public async Task<IActionResult> GetInventario(
+            [FromQuery] int page = 1,
+            [FromQuery] int pageSize = 50,
+            CancellationToken cancellationToken = default)
         {
-            var inventario = await _context.Inventarios
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 1, 500);
+
+            var total = await _context.Inventarios.AsNoTracking().CountAsync(cancellationToken);
+            var items = await _context.Inventarios
                 .AsNoTracking()
-                .ToListAsync();
-            return Ok(inventario);
+                .OrderBy(i => i.IdInventario)
+                .Skip((page - 1) * pageSize)
+                .Take(pageSize)
+                .ToListAsync(cancellationToken);
+
+            return Ok(new
+            {
+                page,
+                pageSize,
+                total,
+                totalPages = (int)Math.Ceiling(total / (double)pageSize),
+                items
+            });
         }
 
-        [HttpGet("{id}")]
-        public async Task<ActionResult<InventarioModel>> GetInventario(int id)
+        [HttpGet("{id:int}")]
+        public async Task<ActionResult<InventarioModel>> GetInventario(int id, CancellationToken cancellationToken = default)
         {
             var inventario = await _context.Inventarios
                 .AsNoTracking()
-                .FirstOrDefaultAsync(i => i.IdInventario == id);
+                .FirstOrDefaultAsync(i => i.IdInventario == id, cancellationToken);
 
             if (inventario == null)
             {
@@ -49,11 +72,11 @@ namespace Inventario.Api.Controllers
         }
 
         [HttpGet("por-Libro/{IdLibro:int}")]
-        public async Task<ActionResult<InventarioModel>> GetInventarioPorLibro(int IdLibro)
+        public async Task<ActionResult<InventarioModel>> GetInventarioPorLibro(int IdLibro, CancellationToken cancellationToken = default)
         {
             var inventario = await _context.Inventarios
                 .AsNoTracking()
-                .FirstOrDefaultAsync(i => i.IdLibro == IdLibro);
+                .FirstOrDefaultAsync(i => i.IdLibro == IdLibro, cancellationToken);
 
             if (inventario == null)
                 return NotFound();
@@ -63,11 +86,11 @@ namespace Inventario.Api.Controllers
 
         // NUEVO GET: Inventario con información del libro
         [HttpGet("{id:int}/con-libro")]
-        public async Task<IActionResult> GetInventarioConLibro(int id)
+        public async Task<IActionResult> GetInventarioConLibro(int id, CancellationToken cancellationToken = default)
         {
             var inventario = await _context.Inventarios
                 .AsNoTracking()
-                .FirstOrDefaultAsync(i => i.IdInventario == id);
+                .FirstOrDefaultAsync(i => i.IdInventario == id, cancellationToken);
 
             if (inventario == null)
                 return NotFound(new { mensaje = "El inventario no existe." });
@@ -77,7 +100,8 @@ namespace Inventario.Api.Controllers
             try
             {
                 using var respuesta = await cliente.GetAsync(
-                    $"api/Libros/{inventario.IdLibro}");
+                    $"api/Libros/{inventario.IdLibro}",
+                    cancellationToken);
 
                 if (respuesta.StatusCode == System.Net.HttpStatusCode.NotFound)
                 {
@@ -91,7 +115,7 @@ namespace Inventario.Api.Controllers
 
                 respuesta.EnsureSuccessStatusCode();
 
-                var json = await respuesta.Content.ReadAsStringAsync();
+                var json = await respuesta.Content.ReadAsStringAsync(cancellationToken);
 
                 var libro = JsonSerializer.Deserialize<object>(
                     json,
@@ -131,20 +155,101 @@ namespace Inventario.Api.Controllers
         }
 
         [HttpPost]
-        public async Task<ActionResult<InventarioModel>> PostInventario(InventarioModel inventario)
+        public async Task<IActionResult> PostInventario(
+            [FromBody] InventarioModel inventario,
+            CancellationToken cancellationToken = default)
         {
-            _context.Inventarios.Add(inventario);
-            await _context.SaveChangesAsync();
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
 
-            return CreatedAtAction(
-                "GetInventario",
-                new { id = inventario.IdInventario },
-                inventario
-            );
+            var result = await _idempotencyService.ExecuteAsync(
+                idempotencyKey,
+                "POST /api/inventario",
+                new { inventario.IdLibro, inventario.Stock, inventario.StockMinimo, inventario.Ubicacion },
+                async () =>
+                {
+                    await SqlRetryHelper.ExecuteWithRetryAsync(async () =>
+                    {
+                        if (inventario.FechaActualizacion == default)
+                        {
+                            inventario.FechaActualizacion = DateTime.UtcNow;
+                        }
+
+                        _context.Inventarios.Add(inventario);
+                        await _context.SaveChangesAsync(cancellationToken);
+                    }, cancellationToken: cancellationToken);
+
+                    return (StatusCodes.Status201Created, (object)inventario);
+                },
+                cancellationToken);
+
+            if (result.IsReplay)
+            {
+                Response.Headers["X-Idempotency-Replay"] = "true";
+            }
+
+            return new ContentResult
+            {
+                StatusCode = result.StatusCode,
+                Content = result.ResponseJson,
+                ContentType = "application/json; charset=utf-8"
+            };
         }
 
-        [HttpPut("{id}")]
-        public async Task<IActionResult> ActualizarInventario(int id, InventarioModel inventario)
+        [HttpPost("lote")]
+        [RequestSizeLimit(104_857_600)]
+        public async Task<IActionResult> PostInventarioLote(
+            [FromBody] List<CrearInventarioDto> inventarios,
+            [FromQuery] int batchSize = 5000,
+            CancellationToken cancellationToken = default)
+        {
+            if (inventarios == null || inventarios.Count == 0)
+            {
+                return BadRequest(new { mensaje = "Debe enviar al menos un registro de inventario en el lote." });
+            }
+
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
+
+            var hashPayload = new
+            {
+                count = inventarios.Count,
+                batchSize,
+                firstIdLibro = inventarios[0].IdLibro,
+                lastIdLibro = inventarios[^1].IdLibro
+            };
+
+            var result = await _idempotencyService.ExecuteAsync(
+                idempotencyKey,
+                "POST /api/inventario/lote",
+                hashPayload,
+                async () =>
+                {
+                    var bulkResult = await _bulkInsertService.InsertarInventariosLoteAsync(
+                        inventarios,
+                        batchSize,
+                        cancellationToken);
+
+                    return (StatusCodes.Status201Created, (object)bulkResult);
+                },
+                cancellationToken);
+
+            if (result.IsReplay)
+            {
+                Response.Headers["X-Idempotency-Replay"] = "true";
+            }
+
+            return new ContentResult
+            {
+                StatusCode = result.StatusCode,
+                Content = result.ResponseJson,
+                ContentType = "application/json; charset=utf-8"
+            };
+        }
+
+        [HttpPut("{id:int}")]
+        public async Task<IActionResult> ActualizarInventario(
+            int id,
+            [FromBody] InventarioModel inventario,
+            CancellationToken cancellationToken = default)
         {
             if (id != inventario.IdInventario)
             {
@@ -152,66 +257,98 @@ namespace Inventario.Api.Controllers
             }
 
             var existe = await _context.Inventarios
-                .AnyAsync(i => i.IdInventario == id);
+                .AnyAsync(i => i.IdInventario == id, cancellationToken);
 
             if (!existe)
             {
                 return NotFound();
             }
 
-            _context.Entry(inventario).State = EntityState.Modified;
+            inventario.FechaActualizacion = DateTime.UtcNow;
 
-            await _context.SaveChangesAsync();
+            await SqlRetryHelper.ExecuteWithRetryAsync(async () =>
+            {
+                _context.Entry(inventario).State = EntityState.Modified;
+                await _context.SaveChangesAsync(cancellationToken);
+            }, cancellationToken: cancellationToken);
 
             return NoContent();
         }
 
-        [HttpDelete("{id}")]
-        public async Task<IActionResult> EliminarInventario(int id)
+        [HttpDelete("{id:int}")]
+        public async Task<IActionResult> EliminarInventario(int id, CancellationToken cancellationToken = default)
         {
-            var inventario = await _context.Inventarios.FindAsync(id);
+            var inventario = await _context.Inventarios.FindAsync(new object[] { id }, cancellationToken);
 
             if (inventario == null)
             {
                 return NotFound();
             }
 
-            _context.Inventarios.Remove(inventario);
-            await _context.SaveChangesAsync();
+            await SqlRetryHelper.ExecuteWithRetryAsync(async () =>
+            {
+                _context.Inventarios.Remove(inventario);
+                await _context.SaveChangesAsync(cancellationToken);
+            }, cancellationToken: cancellationToken);
 
             return NoContent();
         }
 
-
         [HttpPost("desde-libro")]
-        public async Task<ActionResult<InventarioModel>> PostInventarioDesdeLibro(
-    CrearInventarioDto dto)
+        public async Task<IActionResult> PostInventarioDesdeLibro(
+            [FromBody] CrearInventarioDto dto,
+            CancellationToken cancellationToken = default)
         {
-            var existe = await _context.Inventarios
-                .AnyAsync(i => i.IdLibro == dto.IdLibro);
+            var idempotencyKey = Request.Headers["Idempotency-Key"].FirstOrDefault();
 
-            if (existe)
-            {
-                return Conflict(new
+            var result = await _idempotencyService.ExecuteAsync(
+                idempotencyKey,
+                "POST /api/inventario/desde-libro",
+                new { dto.IdLibro, dto.Stock, dto.StockMinimo, dto.Ubicacion },
+                async () =>
                 {
-                    mensaje = "Este libro ya tiene un inventario registrado."
-                });
-            }
-            var inventario = new InventarioModel
-            {
-                IdLibro = dto.IdLibro,
-                Stock = dto.Stock,
-                StockMinimo = dto.StockMinimo,
-                Ubicacion = dto.Ubicacion
-            };
-            _context.Inventarios.Add(inventario);
-            await _context.SaveChangesAsync();
+                    var existe = await _context.Inventarios
+                        .AnyAsync(i => i.IdLibro == dto.IdLibro, cancellationToken);
 
-            return CreatedAtAction(
-                nameof(GetInventario),
-                new { id = inventario.IdInventario },
-                inventario
-            );
+                    if (existe)
+                    {
+                        return (StatusCodes.Status409Conflict, (object)new
+                        {
+                            mensaje = "Este libro ya tiene un inventario registrado."
+                        });
+                    }
+
+                    var inventario = new InventarioModel
+                    {
+                        IdLibro = dto.IdLibro,
+                        Stock = dto.Stock,
+                        StockMinimo = dto.StockMinimo,
+                        Ubicacion = dto.Ubicacion,
+                        FechaActualizacion = DateTime.UtcNow
+                    };
+
+                    await SqlRetryHelper.ExecuteWithRetryAsync(async () =>
+                    {
+                        _context.Inventarios.Add(inventario);
+                        await _context.SaveChangesAsync(cancellationToken);
+                    }, cancellationToken: cancellationToken);
+
+                    return (StatusCodes.Status201Created, (object)inventario);
+                },
+                cancellationToken);
+
+            if (result.IsReplay)
+            {
+                Response.Headers["X-Idempotency-Replay"] = "true";
+            }
+
+            return new ContentResult
+            {
+                StatusCode = result.StatusCode,
+                Content = result.ResponseJson,
+                ContentType = "application/json; charset=utf-8"
+            };
         }
     }
 }
+

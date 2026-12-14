@@ -80,20 +80,74 @@ BEGIN
     PRINT N'Creando tabla dbo.Inventarios...';
     CREATE TABLE dbo.Inventarios
     (
-        IdInventario       INT           IDENTITY(1,1) NOT NULL,
-        IdLibro            INT           NOT NULL,
-        Stock              INT           NOT NULL,
-        UbicacionPasillo   NVARCHAR(50)  NOT NULL,
-        FechaActualizacion DATETIME2(3)  NOT NULL CONSTRAINT DF_Inventarios_Fecha DEFAULT (SYSUTCDATETIME()),
+        IdInventario       INT            IDENTITY(1,1) NOT NULL,
+        IdLibro            INT            NOT NULL,
+        Stock              INT            NOT NULL,
+        StockMinimo        INT            NOT NULL CONSTRAINT DF_Inventarios_StockMinimo DEFAULT (0),
+        Ubicacion          NVARCHAR(100)  NULL,
+        FechaActualizacion DATETIME2(3)   NOT NULL CONSTRAINT DF_Inventarios_Fecha DEFAULT (SYSUTCDATETIME()),
 
         CONSTRAINT PK_Inventarios PRIMARY KEY CLUSTERED (IdInventario),
         CONSTRAINT FK_Inventarios_Libros FOREIGN KEY (IdLibro) REFERENCES dbo.Libros (IdLibro),
-        CONSTRAINT CK_Inventarios_Stock CHECK (Stock >= 0)
+        CONSTRAINT CK_Inventarios_Stock CHECK (Stock >= 0),
+        CONSTRAINT CK_Inventarios_StockMinimo CHECK (StockMinimo >= 0)
     );
 END
 ELSE
 BEGIN
-    PRINT N'Tabla dbo.Inventarios ya existe.';
+    PRINT N'Tabla dbo.Inventarios ya existe. Verificando columnas unificadas...';
+
+    IF COL_LENGTH(N'dbo.Inventarios', N'StockMinimo') IS NULL
+    BEGIN
+        ALTER TABLE dbo.Inventarios
+            ADD StockMinimo INT NOT NULL
+            CONSTRAINT DF_Inventarios_StockMinimo DEFAULT (0);
+    END
+
+    IF COL_LENGTH(N'dbo.Inventarios', N'Ubicacion') IS NULL
+    BEGIN
+        IF COL_LENGTH(N'dbo.Inventarios', N'UbicacionPasillo') IS NOT NULL
+        BEGIN
+            IF EXISTS (
+                SELECT 1
+                FROM sys.indexes
+                WHERE object_id = OBJECT_ID(N'dbo.Inventarios')
+                  AND name = N'IX_Inventarios_IdLibro'
+            )
+            BEGIN
+                DROP INDEX IX_Inventarios_IdLibro ON dbo.Inventarios;
+            END
+
+            EXEC sp_rename N'dbo.Inventarios.UbicacionPasillo', N'Ubicacion', N'COLUMN';
+            ALTER TABLE dbo.Inventarios ALTER COLUMN Ubicacion NVARCHAR(100) NULL;
+        END
+        ELSE
+        BEGIN
+            ALTER TABLE dbo.Inventarios ADD Ubicacion NVARCHAR(100) NULL;
+        END
+    END
+    ELSE
+    BEGIN
+        ALTER TABLE dbo.Inventarios ALTER COLUMN Ubicacion NVARCHAR(100) NULL;
+    END
+
+    IF COL_LENGTH(N'dbo.Inventarios', N'FechaActualizacion') IS NULL
+    BEGIN
+        ALTER TABLE dbo.Inventarios
+            ADD FechaActualizacion DATETIME2(3) NOT NULL
+            CONSTRAINT DF_Inventarios_Fecha DEFAULT (SYSUTCDATETIME());
+    END
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM sys.foreign_keys
+        WHERE name = N'FK_Inventarios_Libros'
+          AND parent_object_id = OBJECT_ID(N'dbo.Inventarios')
+    )
+    BEGIN
+        ALTER TABLE dbo.Inventarios
+            ADD CONSTRAINT FK_Inventarios_Libros FOREIGN KEY (IdLibro) REFERENCES dbo.Libros (IdLibro);
+    END
 END
 GO
 
@@ -108,7 +162,7 @@ BEGIN
     PRINT N'Creando índice IX_Inventarios_IdLibro...';
     CREATE NONCLUSTERED INDEX IX_Inventarios_IdLibro
         ON dbo.Inventarios (IdLibro)
-        INCLUDE (Stock, UbicacionPasillo);
+        INCLUDE (Stock, StockMinimo, Ubicacion);
 END
 GO
 
