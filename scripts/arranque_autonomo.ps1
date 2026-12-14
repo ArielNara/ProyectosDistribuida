@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Script autónomo universal para las 6 laptops LAN (L1..L6) — Sistemas Distribuidos Grupo 2.
     IMPORTANTE: NO modifica la configuración de red ni las IPs de Windows.
@@ -28,7 +28,7 @@ param(
     [switch]$SkipGitSync
 )
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = "Continue"
 
 function Write-Info([string]$Msg) { Write-Host "[INFO]  $Msg" -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host "[OK]    $Msg" -ForegroundColor Green }
@@ -513,3 +513,4 @@ switch ($detectedRole) {
 }
 
 Write-Ok "Arranque autónomo completado para rol $detectedRole ($myIp)."
+
